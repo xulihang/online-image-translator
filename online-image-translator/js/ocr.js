@@ -626,6 +626,21 @@ const OCR = (function() {
     return mergeTextBoxes(items, sourceLang, xSpacing, ySpacing);
   }
 
+  // Run PP-DocLayoutV3 layout analysis when it is the selected method,
+  // returning the detected text regions as panels for PanelMerger. Detection
+  // failure is not fatal: an empty list falls back to clustering by proximity.
+  async function detectLayoutPanels(imageDataURL, onProgress) {
+    if (!Settings.get('layoutAnalysis')) return [];
+    if (Settings.get('layoutAnalysisMethod') !== 'ppdoclayout') return [];
+    if (typeof DocLayout === 'undefined') return [];
+    try {
+      return await DocLayout.detectPanels(imageDataURL, onProgress);
+    } catch (e) {
+      console.warn('Layout analysis failed:', e);
+      return [];
+    }
+  }
+
   // ==================== YOLO Detection (from page-ocr.js) ====================
 
   let yoloSession = null;
@@ -800,7 +815,7 @@ const OCR = (function() {
 
   // ==================== Main OCR Functions ====================
 
-  async function doPaddleOCR(imageDataURL, sourceLang) {
+  async function doPaddleOCR(imageDataURL, sourceLang, onProgress) {
     const Paddle = window['esearch-ocr'];
     const img = new Image();
     img.src = imageDataURL;
@@ -826,7 +841,10 @@ const OCR = (function() {
       });
     });
     console.log(srcItems);
-    const mergedGroups = mergeRecognizedItems(srcItems, sourceLang);
+    // Layout analysis groups the lines by the detected text regions, so
+    // neighbouring paragraphs are not merged together.
+    const panels = await detectLayoutPanels(imageDataURL, onProgress);
+    const mergedGroups = mergeRecognizedItems(srcItems, sourceLang, panels);
 
     const boxes = [];
     mergedGroups.forEach(function(group) {
@@ -840,7 +858,7 @@ const OCR = (function() {
     return boxes;
   }
 
-  async function doPaddleOCRYolo(imageDataURL, sourceLang, yoloUrl) {
+  async function doPaddleOCRYolo(imageDataURL, sourceLang, yoloUrl, onProgress) {
     const Paddle = window['esearch-ocr'];
     await ensureYOLOModel(yoloUrl);
 
@@ -892,7 +910,12 @@ const OCR = (function() {
       if (w < 10 || h < 10) continue;
       balloons.push({ left: b[0], top: b[1], width: w, height: h });
     }
-    const mergedGroups = mergeRecognizedItems(srcItems, sourceLang, balloons);
+    // Without YOLO balloons, the selected layout analyzer supplies the
+    // panels the lines are grouped by.
+    const panels = balloons.length > 0
+      ? balloons
+      : await detectLayoutPanels(imageDataURL, onProgress);
+    const mergedGroups = mergeRecognizedItems(srcItems, sourceLang, panels);
 
     const boxes = [];
     mergedGroups.forEach(function(group) {
@@ -951,9 +974,9 @@ const OCR = (function() {
       const scale = result.scale || 1;
       let boxes;
       if (useYOLO) {
-        boxes = await doPaddleOCRYolo(result.dataURL, sourceLang, yoloUrl);
+        boxes = await doPaddleOCRYolo(result.dataURL, sourceLang, yoloUrl, onProgress);
       } else {
-        boxes = await doPaddleOCR(result.dataURL, sourceLang);
+        boxes = await doPaddleOCR(result.dataURL, sourceLang, onProgress);
       }
       if (scale !== 1) {
         boxes.forEach(function(box) {
@@ -983,7 +1006,9 @@ const OCR = (function() {
         promises.push(
           downscaleDataURL(partDataURL, 1500).then(function(result) {
             const scale = result.scale || 1;
-            return (useYOLO ? doPaddleOCRYolo(result.dataURL, sourceLang, yoloUrl) : doPaddleOCR(result.dataURL, sourceLang))
+            return (useYOLO
+                ? doPaddleOCRYolo(result.dataURL, sourceLang, yoloUrl, onProgress)
+                : doPaddleOCR(result.dataURL, sourceLang, onProgress))
               .then(function(boxes) {
                 for (let j = 0; j < boxes.length; j++) {
                   // Scale back from downscaled space to original part space
@@ -1015,6 +1040,7 @@ const OCR = (function() {
     initPaddle: initPaddle,
     paddleOCR: paddleOCR,
     loadDependencies: loadDependencies,
+    loadModelBuffer: loadModelBuffer,
     isDepsLoaded: function() { return depsLoaded; },
     isPaddleReady: function() { return paddleReady; },
     getPaddleLang: function() { return paddleCurrentLang; }
