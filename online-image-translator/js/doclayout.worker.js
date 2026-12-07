@@ -26,6 +26,38 @@ function disposeOutputs(outputs) {
   }
 }
 
+function sigmoid(value) {
+  if (value >= 0) return 1 / (1 + Math.exp(-value));
+  const exponential = Math.exp(value);
+  return exponential / (1 + exponential);
+}
+
+// order_logits[q][r] is the model's vote that query q comes before query r.
+// The SDK turns those pairwise votes into one reading-order rank per query.
+function readingOrderRanks(orderLogits, queries) {
+  const votes = new Float64Array(queries);
+  for (let query = 0; query < queries; query++) {
+    let vote = 0;
+    for (let previous = 0; previous < query; previous++) {
+      vote += sigmoid(orderLogits[previous * queries + query]);
+    }
+    for (let next = query + 1; next < queries; next++) {
+      vote += 1 - sigmoid(orderLogits[query * queries + next]);
+    }
+    votes[query] = vote;
+  }
+
+  const pointers = [];
+  for (let query = 0; query < queries; query++) pointers.push(query);
+  pointers.sort(function(left, right) {
+    return votes[left] - votes[right] || left - right;
+  });
+
+  const ranks = new Int32Array(queries);
+  for (let rank = 0; rank < pointers.length; rank++) ranks[pointers[rank]] = rank;
+  return ranks;
+}
+
 self.onmessage = async function(e) {
   const msg = e.data || {};
   try {
@@ -68,6 +100,7 @@ self.onmessage = async function(e) {
 
       const logits = outputs.logits || outputs[session.outputNames[0]];
       const boxes = outputs.pred_boxes || outputs[session.outputNames[1]];
+      const orderLogits = outputs.order_logits || outputs[session.outputNames[2]];
       if (!logits || !boxes) throw new Error('Layout model outputs are missing');
 
       const result = {
@@ -75,10 +108,13 @@ self.onmessage = async function(e) {
         logits: logits.data.slice(),
         logitsDims: Array.prototype.slice.call(logits.dims),
         boxes: boxes.data.slice(),
-        boxesDims: Array.prototype.slice.call(boxes.dims)
+        boxesDims: Array.prototype.slice.call(boxes.dims),
+        orderRanks: orderLogits ? readingOrderRanks(orderLogits.data, orderLogits.dims[1]) : null
       };
       disposeOutputs(outputs);
-      self.postMessage(result, [result.logits.buffer, result.boxes.buffer]);
+      const transfer = [result.logits.buffer, result.boxes.buffer];
+      if (result.orderRanks) transfer.push(result.orderRanks.buffer);
+      self.postMessage(result, transfer);
       return;
     }
   } catch (err) {

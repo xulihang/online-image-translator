@@ -640,6 +640,13 @@ const OCR = (function() {
     } else {
       merged = mergeTextBoxes(items, sourceLang, xSpacing, ySpacing);
     }
+    // PP-DocLayout also predicts a reading order for the detected regions;
+    // keep it instead of the purely geometric block order.
+    if (merged.length > 1 && balloons && balloons.length > 0
+        && Settings.get('layoutAnalysisMethod') === 'ppdoclayout'
+        && typeof DocLayout !== 'undefined' && DocLayout.orderBlocks) {
+      merged = DocLayout.orderBlocks(merged, balloons);
+    }
     // Log the blocks in the order they will be rendered, to check the reading
     // order of the merge.
     console.log('[Merge] ' + merged.length + ' blocks, panels: ' +
