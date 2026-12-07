@@ -1041,6 +1041,7 @@ const OCR = (function() {
     paddleOCR: paddleOCR,
     loadDependencies: loadDependencies,
     loadModelBuffer: loadModelBuffer,
+    getBackend: resolveBackend,
     isDepsLoaded: function() { return depsLoaded; },
     isPaddleReady: function() { return paddleReady; },
     getPaddleLang: function() { return paddleCurrentLang; }

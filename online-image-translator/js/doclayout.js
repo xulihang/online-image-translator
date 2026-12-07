@@ -43,6 +43,9 @@ const DocLayout = (function() {
 
   let session = null;
   let sessionPromise = null;
+  let sessionBackend = null;
+  // Set when WebGPU cannot run the model, so later detections skip it.
+  let forceWasm = false;
   // ONNX Runtime sessions are not guaranteed to accept concurrent runs (the
   // tall-image path starts several OCR parts at once), so detections queue up.
   let queue = Promise.resolve();
@@ -53,36 +56,54 @@ const DocLayout = (function() {
     return exponential / (1 + exponential);
   }
 
-  // Create the ONNX session once. The model comes from the OCR module's
-  // IndexedDB cache and runs on the backend chosen for PaddleOCR.
+  function disposeSession(ortSession) {
+    try {
+      if (ortSession && typeof ortSession.release === 'function') {
+        const released = ortSession.release();
+        if (released && typeof released.catch === 'function') released.catch(function() {});
+      }
+    } catch (e) {}
+  }
+
+  async function createSession(useWasm) {
+    if (!window.ort) throw new Error('ONNX Runtime is not loaded');
+
+    let modelBuffer = null;
+    for (let i = 0; i < MODEL_URLS.length; i++) {
+      try {
+        modelBuffer = await OCR.loadModelBuffer(MODEL_URLS[i]);
+        break;
+      } catch (e) {
+        if (i === MODEL_URLS.length - 1) throw e;
+        console.warn('[DocLayout] Model download failed, trying mirror:', e);
+      }
+    }
+
+    // Follow the OCR backend setting. The model is 74 MB in memory and runs
+    // much faster on WebGPU; if WebGPU cannot run it, ensureSession() rebuilds
+    // the session on WASM.
+    sessionBackend = useWasm ? 'wasm' : 'webgpu';
+    session = await window.ort.InferenceSession.create(modelBuffer, {
+      executionProviders: useWasm ? ['wasm'] : ['webgpu', 'wasm'],
+      graphOptimizationLevel: 'all'
+    });
+    return session;
+  }
+
+  // Create the ONNX session once, on the backend selected for PaddleOCR.
+  // If WebGPU session creation fails, fall back to WASM straight away.
   async function ensureSession() {
     if (session) return session;
     if (sessionPromise) return sessionPromise;
 
-    sessionPromise = (async function() {
-      if (!window.ort) throw new Error('ONNX Runtime is not loaded');
-
-      let modelBuffer = null;
-      for (let i = 0; i < MODEL_URLS.length; i++) {
-        try {
-          modelBuffer = await OCR.loadModelBuffer(MODEL_URLS[i]);
-          break;
-        } catch (e) {
-          if (i === MODEL_URLS.length - 1) throw e;
-          console.warn('[DocLayout] Model download failed, trying mirror:', e);
-        }
-      }
-
-      // Always run on the WASM EP: the model's MaxPool uses ceil() in its
-      // output shape, which ORT WebGPU does not support ("using ceil() in
-      // shape computation is not yet supported for MaxPool"). The same fp16
-      // model was verified on WASM, so the OCR backend does not matter here.
-      session = await window.ort.InferenceSession.create(modelBuffer, {
-        executionProviders: ['wasm'],
-        graphOptimizationLevel: 'all'
-      });
-      return session;
-    })();
+    const wantedWasm = forceWasm || typeof OCR === 'undefined'
+      || !OCR.getBackend || OCR.getBackend() !== 'webgpu';
+    sessionPromise = createSession(wantedWasm).catch(async function(e) {
+      if (wantedWasm) throw e;
+      console.warn('[DocLayout] WebGPU session failed, falling back to WASM:', e);
+      forceWasm = true;
+      return createSession(true);
+    });
 
     try {
       return await sessionPromise;
@@ -90,6 +111,36 @@ const DocLayout = (function() {
       // Let a later run retry (e.g. the network came back).
       sessionPromise = null;
       throw e;
+    }
+  }
+
+  async function runOnce(ortSession, data) {
+    const input = new window.ort.Tensor('float32', data, [1, 3, INPUT_SIZE, INPUT_SIZE]);
+    const feeds = {};
+    feeds[ortSession.inputNames[0]] = input;
+    try {
+      return await ortSession.run(feeds);
+    } finally {
+      if (input.dispose) input.dispose();
+    }
+  }
+
+  // Some models/ops are claimed by the WebGPU EP but fail when the kernel is
+  // compiled (e.g. MaxPool with ceil_mode). Rebuild the session on WASM and
+  // retry the inference once.
+  async function runWithFallback(data) {
+    let ortSession = await ensureSession();
+    try {
+      return await runOnce(ortSession, data);
+    } catch (e) {
+      if (sessionBackend !== 'webgpu') throw e;
+      console.warn('[DocLayout] WebGPU inference failed, retrying on WASM:', e);
+      forceWasm = true;
+      disposeSession(ortSession);
+      session = null;
+      sessionPromise = null;
+      ortSession = await ensureSession();
+      return await runOnce(ortSession, data);
     }
   }
 
@@ -193,23 +244,13 @@ const DocLayout = (function() {
     });
 
     if (onProgress) onProgress(t('layout_model_loading'));
-    const ortSession = await ensureSession();
+    await ensureSession();
 
     if (onProgress) onProgress(t('layout_analyzing'));
     const data = preprocess(img);
-    const input = new window.ort.Tensor('float32', data, [1, 3, INPUT_SIZE, INPUT_SIZE]);
-    const feeds = {};
-    feeds[ortSession.inputNames[0]] = input;
-
-    let outputMap;
-    try {
-      outputMap = await ortSession.run(feeds);
-    } finally {
-      if (input.dispose) input.dispose();
-    }
-
-    const logits = findOutput(outputMap, ortSession, 'logits', 0);
-    const boxes = findOutput(outputMap, ortSession, 'pred_boxes', 1);
+    const outputMap = await runWithFallback(data);
+    const logits = findOutput(outputMap, session, 'logits', 0);
+    const boxes = findOutput(outputMap, session, 'pred_boxes', 1);
     const width = img.naturalWidth || img.width;
     const height = img.naturalHeight || img.height;
 
