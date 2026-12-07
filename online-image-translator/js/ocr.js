@@ -266,6 +266,20 @@ const OCR = (function() {
     return 'webgpu';
   }
 
+  // Runtime info for workers (e.g. the layout analysis worker), so they load
+  // the same ONNX Runtime version and WASM files as this page.
+  function getOrtInfo() {
+    const backend = resolveBackend();
+    const version = backend === 'webgpu' ? ORT_VERSION_WEBGPU : ORT_VERSION_WASM;
+    const wasmPaths = (window.ort && window.ort.env && window.ort.env.wasm && window.ort.env.wasm.wasmPaths) ||
+      ortUrl(version, '');
+    return {
+      backend: backend,
+      scripts: [ortUrl(version, 'ort.min.js'), ortFallbackUrl(version, 'ort.min.js')],
+      wasmPaths: wasmPaths
+    };
+  }
+
   // Apply user-configured extra PaddleOCR params (a JSON string from
   // Settings, e.g. det_db_thresh / detMean / erode_size) onto an init
   // options object. Invalid or empty config is ignored.
@@ -620,10 +634,23 @@ const OCR = (function() {
   function mergeRecognizedItems(items, sourceLang, balloons) {
     const xSpacing = Settings.get('xSpacing');
     const ySpacing = Settings.get('ySpacing');
+    let merged;
     if (Settings.get('layoutAnalysis') && typeof PanelMerger !== 'undefined') {
-      return PanelMerger.merge(items, sourceLang, xSpacing, ySpacing, balloons);
+      merged = PanelMerger.merge(items, sourceLang, xSpacing, ySpacing, balloons);
+    } else {
+      merged = mergeTextBoxes(items, sourceLang, xSpacing, ySpacing);
     }
-    return mergeTextBoxes(items, sourceLang, xSpacing, ySpacing);
+    // Log the blocks in the order they will be rendered, to check the reading
+    // order of the merge.
+    console.log('[Merge] ' + merged.length + ' blocks, panels: ' +
+      ((balloons && balloons.length) || 0));
+    merged.forEach(function(block, index) {
+      const b = block.box;
+      const left = Math.round(Math.min(b[0][0], b[3][0]));
+      const top = Math.round(Math.min(b[0][1], b[1][1]));
+      console.log('  ' + (index + 1) + '. (' + left + ', ' + top + ') ' + (block.text || ''));
+    });
+    return merged;
   }
 
   // Run PP-DocLayoutV3 layout analysis when it is the selected method,
@@ -1042,6 +1069,7 @@ const OCR = (function() {
     loadDependencies: loadDependencies,
     loadModelBuffer: loadModelBuffer,
     getBackend: resolveBackend,
+    getOrtInfo: getOrtInfo,
     isDepsLoaded: function() { return depsLoaded; },
     isPaddleReady: function() { return paddleReady; },
     getPaddleLang: function() { return paddleCurrentLang; }

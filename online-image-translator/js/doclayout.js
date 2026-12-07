@@ -41,11 +41,29 @@ const DocLayout = (function() {
     reference_content: true, text: true, vision_footnote: true
   };
 
+  // The worker script sits next to this one, so the path also works from the
+  // localized pages that load this file by absolute URL.
+  function findScriptUrl() {
+    if (typeof document === 'undefined') return '';
+    if (document.currentScript && document.currentScript.src) return document.currentScript.src;
+    const scripts = document.getElementsByTagName('script');
+    for (let i = scripts.length - 1; i >= 0; i--) {
+      if (/\/doclayout\.js(\?|$)/.test(scripts[i].src)) return scripts[i].src;
+    }
+    return '';
+  }
+  const SCRIPT_URL = findScriptUrl();
+  const WORKER_URL = SCRIPT_URL
+    ? new URL('doclayout.worker.js', SCRIPT_URL).href
+    : 'js/doclayout.worker.js';
+
   let session = null;
   let sessionPromise = null;
-  let sessionBackend = null;
-  // Set when WebGPU cannot run the model, so later detections skip it.
+  // Set when WebGPU cannot run the model, so later detections use WASM.
   let forceWasm = false;
+  // WebGPU inference runs in an isolated worker; null until needed.
+  let worker = null;
+  let workerReady = false;
   // ONNX Runtime sessions are not guaranteed to accept concurrent runs (the
   // tall-image path starts several OCR parts at once), so detections queue up.
   let queue = Promise.resolve();
@@ -56,62 +74,41 @@ const DocLayout = (function() {
     return exponential / (1 + exponential);
   }
 
-  function disposeSession(ortSession) {
-    try {
-      if (ortSession && typeof ortSession.release === 'function') {
-        const released = ortSession.release();
-        if (released && typeof released.catch === 'function') released.catch(function() {});
-      }
-    } catch (e) {}
-  }
-
-  async function createSession(useWasm) {
-    if (!window.ort) throw new Error('ONNX Runtime is not loaded');
-
-    let modelBuffer = null;
+  async function loadModelBuffer() {
     for (let i = 0; i < MODEL_URLS.length; i++) {
       try {
-        modelBuffer = await OCR.loadModelBuffer(MODEL_URLS[i]);
-        break;
+        return await OCR.loadModelBuffer(MODEL_URLS[i]);
       } catch (e) {
         if (i === MODEL_URLS.length - 1) throw e;
         console.warn('[DocLayout] Model download failed, trying mirror:', e);
       }
     }
+    return null;
+  }
 
-    // Follow the OCR backend setting. The model is 74 MB in memory and runs
-    // much faster on WebGPU; if WebGPU cannot run it, ensureSession() rebuilds
-    // the session on WASM.
-    sessionBackend = useWasm ? 'wasm' : 'webgpu';
+  // The main-thread session always uses WASM. The WebGPU attempt runs in the
+  // worker so that a failing WebGPU kernel cannot poison PaddleOCR's ORT
+  // instance (ORT's WebGPU backend keeps its reentrancy guard set when a
+  // kernel throws, after which every following kernel errors out).
+  async function createSession() {
+    if (!window.ort) throw new Error('ONNX Runtime is not loaded');
+    const modelBuffer = await loadModelBuffer();
     session = await window.ort.InferenceSession.create(modelBuffer, {
-      executionProviders: useWasm ? ['wasm'] : ['webgpu', 'wasm'],
+      executionProviders: ['wasm'],
       graphOptimizationLevel: 'all'
     });
     return session;
   }
 
-  // Create the ONNX session once, on the backend selected for PaddleOCR.
-  // If WebGPU session creation fails, fall back to WASM straight away.
   async function ensureSession() {
     if (session) return session;
     if (sessionPromise) return sessionPromise;
-
-    const wantedWasm = forceWasm || typeof OCR === 'undefined'
-      || !OCR.getBackend || OCR.getBackend() !== 'webgpu';
-    sessionPromise = createSession(wantedWasm).catch(async function(e) {
-      if (wantedWasm) throw e;
-      console.warn('[DocLayout] WebGPU session failed, falling back to WASM:', e);
-      forceWasm = true;
-      return createSession(true);
-    });
-
-    try {
-      return await sessionPromise;
-    } catch (e) {
+    sessionPromise = createSession().catch(function(e) {
       // Let a later run retry (e.g. the network came back).
       sessionPromise = null;
       throw e;
-    }
+    });
+    return sessionPromise;
   }
 
   async function runOnce(ortSession, data) {
@@ -125,23 +122,98 @@ const DocLayout = (function() {
     }
   }
 
-  // Some models/ops are claimed by the WebGPU EP but fail when the kernel is
-  // compiled (e.g. MaxPool with ceil_mode). Rebuild the session on WASM and
-  // retry the inference once.
-  async function runWithFallback(data) {
-    let ortSession = await ensureSession();
-    try {
-      return await runOnce(ortSession, data);
-    } catch (e) {
-      if (sessionBackend !== 'webgpu') throw e;
-      console.warn('[DocLayout] WebGPU inference failed, retrying on WASM:', e);
-      forceWasm = true;
-      disposeSession(ortSession);
-      session = null;
-      sessionPromise = null;
-      ortSession = await ensureSession();
-      return await runOnce(ortSession, data);
+  function disposeOutputs(outputs) {
+    const seen = [];
+    for (const name in outputs) {
+      const tensor = outputs[name];
+      if (tensor && tensor.dispose && seen.indexOf(tensor) === -1) {
+        seen.push(tensor);
+        tensor.dispose();
+      }
     }
+  }
+
+  function callWorker(message, transfer) {
+    return new Promise(function(resolve, reject) {
+      if (!worker) {
+        reject(new Error('Layout worker is not running'));
+        return;
+      }
+      worker.onmessage = function(e) {
+        const data = e.data || {};
+        if (data.type === 'error') reject(new Error(data.message));
+        else resolve(data);
+      };
+      worker.onerror = function(e) {
+        reject(new Error((e && e.message) || 'Layout worker error'));
+      };
+      worker.postMessage(message, transfer || []);
+    });
+  }
+
+  async function ensureWorker() {
+    if (worker && workerReady) return worker;
+    if (typeof Worker === 'undefined') throw new Error('Web Workers are not supported');
+
+    const info = OCR.getOrtInfo();
+    // The buffer is transferred to the worker; the main thread re-reads it
+    // from the IndexedDB cache if the WASM fallback is needed.
+    const modelBuffer = await loadModelBuffer();
+
+    worker = new Worker(WORKER_URL);
+    workerReady = false;
+    await callWorker({
+      type: 'init',
+      scripts: info.scripts,
+      wasmPaths: info.wasmPaths,
+      backend: 'webgpu',
+      modelBuffer: modelBuffer
+    }, [modelBuffer]);
+    workerReady = true;
+    return worker;
+  }
+
+  function terminateWorker() {
+    if (worker) {
+      try { worker.terminate(); } catch (e) {}
+    }
+    worker = null;
+    workerReady = false;
+  }
+
+  // Run on the backend selected for OCR. WebGPU runs in the worker; on any
+  // worker failure the detection falls back to the main-thread WASM session.
+  async function runWithFallback(data) {
+    const wantsWebgpu = !forceWasm && typeof OCR !== 'undefined'
+      && OCR.getBackend && OCR.getBackend() === 'webgpu';
+
+    if (wantsWebgpu) {
+      try {
+        await ensureWorker();
+        const result = await callWorker({
+          type: 'run',
+          data: data,
+          dims: [1, 3, INPUT_SIZE, INPUT_SIZE]
+        });
+        return {
+          logits: { data: result.logits, dims: result.logitsDims },
+          boxes: { data: result.boxes, dims: result.boxesDims },
+          dispose: function() {}
+        };
+      } catch (e) {
+        console.warn('[DocLayout] WebGPU failed, using WASM:', e);
+        forceWasm = true;
+        terminateWorker();
+      }
+    }
+
+    const ortSession = await ensureSession();
+    const outputs = await runOnce(ortSession, data);
+    return {
+      logits: findOutput(outputs, ortSession, 'logits', 0),
+      boxes: findOutput(outputs, ortSession, 'pred_boxes', 1),
+      dispose: function() { disposeOutputs(outputs); }
+    };
   }
 
   // Resize the whole image to the model's square input (as the SDK's
@@ -244,28 +316,20 @@ const DocLayout = (function() {
     });
 
     if (onProgress) onProgress(t('layout_model_loading'));
-    await ensureSession();
 
     if (onProgress) onProgress(t('layout_analyzing'));
     const data = preprocess(img);
-    const outputMap = await runWithFallback(data);
-    const logits = findOutput(outputMap, session, 'logits', 0);
-    const boxes = findOutput(outputMap, session, 'pred_boxes', 1);
+    const result = await runWithFallback(data);
     const width = img.naturalWidth || img.width;
     const height = img.naturalHeight || img.height;
 
     let regions = [];
     try {
-      if (logits && boxes) regions = postprocess(logits, boxes, width, height);
-    } finally {
-      const seen = [];
-      for (const name in outputMap) {
-        const tensor = outputMap[name];
-        if (tensor && tensor.dispose && seen.indexOf(tensor) === -1) {
-          seen.push(tensor);
-          tensor.dispose();
-        }
+      if (result.logits && result.boxes) {
+        regions = postprocess(result.logits, result.boxes, width, height);
       }
+    } finally {
+      result.dispose();
     }
     return regions;
   }
